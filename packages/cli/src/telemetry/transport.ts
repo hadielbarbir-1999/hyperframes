@@ -1,11 +1,23 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { unlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { readdir, readFile, rm } from "node:fs/promises";
+import { request } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { POSTHOG_API_KEY } from "./posthogKey.js";
-import { readConfig } from "./config.js";
+import { CONFIG_PATH, readConfig } from "./config.js";
+import { fetchGoesThroughEnvProxy } from "@hyperframes/core/env-proxy";
 import { hostAnswers } from "../utils/hostAnswers.js";
+import { hyperframesConfigDir } from "../utils/configDir.js";
 
 // This is a public project API key — safe to embed in client-side code.
 // It only allows writing events, not reading data.
@@ -141,14 +153,7 @@ async function sendQueued(): Promise<boolean> {
   const timeout = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
 
   try {
-    const res = await fetch(`${POSTHOG_HOST}/batch/`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Connection: "close" },
-      body: payload,
-      signal: controller.signal,
-    });
-    // Nothing reads the reply; drop it so a stalled body cannot hold the socket open.
-    await res.body?.cancel();
+    await postWithFetch(payload, controller.signal);
     // Delivered — forget exactly what was sent (events queued while the
     // request was in flight stay for the next flush).
     const sent = new Set(snapshot);
@@ -163,15 +168,28 @@ async function sendQueued(): Promise<boolean> {
   }
 }
 
+async function postWithFetch(body: string, signal: AbortSignal): Promise<void> {
+  const res = await fetch(`${POSTHOG_HOST}/batch/`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Connection: "close" },
+    body,
+    signal,
+  });
+  // Nothing reads the reply; drop it so a stalled body cannot hold the socket open.
+  await res.body?.cancel();
+}
+
 /**
  * Fire-and-forget flush for use in the `exit` event handler.
  * Spawns a detached child process that sends the HTTP request independently,
- * so the parent process exits immediately without waiting.
+ * so the parent process exits immediately without waiting. On Windows no
+ * child is started: the next command sends them.
  */
 export function flushSync(): void {
   const payload = buildPayload(eventQueue);
   if (payload == null) return;
   eventQueue = [];
+  if (process.platform === "win32") return keepForNextCommand(payload);
 
   // The batch rides in a file, not the command line: Windows caps a command line at 32,767 chars
   // and a render's batch is larger, so the spawn threw and every event was lost.
@@ -194,4 +212,97 @@ export function flushSync(): void {
       unlinkSync(file);
     } catch {}
   }
+}
+
+const KEPT_FILES = 20;
+const KEPT_FILE_BYTES = 256 * 1024;
+const keptDir = () => hyperframesConfigDir("unsent-events");
+
+function keepForNextCommand(payload: string): void {
+  if (Buffer.byteLength(payload) > KEPT_FILE_BYTES) return;
+  try {
+    // The person may have opted out in another window since this command started.
+    if (JSON.parse(readFileSync(CONFIG_PATH, "utf8")).telemetryEnabled !== true) return;
+    mkdirSync(keptDir(), { recursive: true, mode: 0o700 });
+    // Names start with the time, so the oldest come first.
+    const older = readdirSync(keptDir())
+      .sort()
+      .slice(0, 1 - KEPT_FILES);
+    for (const name of older) rmSync(join(keptDir(), name), { force: true });
+    const file = join(keptDir(), `${Date.now()}-${randomUUID()}`);
+    writeFileSync(file, payload, { mode: 0o600 });
+    renameSync(file, `${file}.json`);
+  } catch {
+    // expected: a home folder that cannot be written; usage events never fail a command
+  }
+}
+
+/** For a person who opted out: what earlier commands kept is never sent. */
+export function dropKeptEvents(): void {
+  try {
+    rmSync(keptDir(), { recursive: true, force: true });
+  } catch {
+    // expected: a file held open by another command; it is dropped by the next one
+  }
+}
+
+/** Sends what earlier commands kept. The answer stops it, so the end of a command never waits. */
+export function sendKeptEvents(): () => void {
+  const stop = new AbortController();
+  void sendKept(stop.signal).catch(() => {});
+  return () => stop.abort();
+}
+
+async function sendKept(signal: AbortSignal): Promise<void> {
+  // Only `fetch` takes the proxy, and an aborted one would hold the end of the command.
+  if (fetchGoesThroughEnvProxy()) return;
+  const files = await keptFiles();
+  if (files.length === 0 || !(await hostAnswers(new URL(POSTHOG_HOST).hostname, signal))) return;
+  await sendFiles(files, (body) => post(body, signal));
+}
+
+/** For a process nobody waits for: the system's own lookup and a proxy reach more networks, but can hold a command. */
+export async function sendKeptFromBackground(): Promise<void> {
+  const inTime = AbortSignal.timeout(FLUSH_TIMEOUT_MS);
+  await sendFiles(await keptFiles(), (body) => postWithFetch(body, inTime));
+}
+
+async function keptFiles(): Promise<string[]> {
+  const names = await readdir(keptDir()).catch(() => []);
+  return names.filter((name) => name.endsWith(".json")).map((name) => join(keptDir(), name));
+}
+
+async function sendFiles(files: string[], send: (body: string) => Promise<unknown>): Promise<void> {
+  const read = (await Promise.all(files.map(keptBatch))).filter((kept) => kept !== undefined);
+  const batch = read.flatMap((kept) => kept.batch);
+  if (batch.length > 0) await send(JSON.stringify({ api_key: POSTHOG_API_KEY, batch }));
+  for (const { file } of read) await rm(file, { force: true });
+}
+
+async function keptBatch(file: string): Promise<{ file: string; batch: unknown[] } | undefined> {
+  // Another command may have sent it, or another program holds it: then it is not this command's to remove.
+  const text = await readFile(file, "utf8").catch(() => undefined);
+  if (text === undefined) return undefined;
+  try {
+    return { file, batch: [JSON.parse(text).batch ?? []].flat() };
+  } catch {
+    // expected: a damaged file is removed unsent
+    return { file, batch: [] };
+  }
+}
+
+/** Not `fetch`: an aborted one holds the process until its connection attempt times out, 10 s later. */
+function post(body: string, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const headers = {
+      "Content-Type": "application/json",
+      "Content-Length": Buffer.byteLength(body),
+    };
+    const options = { method: "POST", headers, agent: false, signal, timeout: FLUSH_TIMEOUT_MS };
+    const sending = request(`${POSTHOG_HOST}/batch/`, options, (response) => {
+      response.resume().once("end", resolve).once("error", reject);
+    });
+    sending.once("timeout", () => sending.destroy(new Error("no answer")));
+    sending.once("error", reject).end(body);
+  });
 }
