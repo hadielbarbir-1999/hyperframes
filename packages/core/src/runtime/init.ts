@@ -24,6 +24,7 @@ import { clipsFirstRenderedIn } from "./firstRenderReveal";
 import { refreshSvgSelectorAliases } from "../compiler/svgSelectorAliases";
 import { RUNTIME_FILLER } from "./protocol";
 import {
+  comesBackWhenDue,
   giveBackWhenDue,
   preloadMedia,
   prefetchMedia,
@@ -2898,7 +2899,7 @@ export function initSandboxRuntimeModular(): void {
     if (!freesBufferedVideo(el) || mediaNearPlayhead.get(el) !== false || el.readyState === 0)
       return;
     setRuntimePreload(el, "none");
-    withoutOwnTimingRecords(el, () => releaseMedia(el, true));
+    letGo(el, true, state.currentTime);
   };
   const onMediaErrorForProxy = (event: Event) => {
     if (isMediaElement(event.currentTarget)) {
@@ -3249,6 +3250,10 @@ export function initSandboxRuntimeModular(): void {
     const span = sectionWindow(el);
     return (!span || (time >= span.start && time < span.end)) && visibleAt(el, time);
   };
+  const letGo = (el: HTMLMediaElement, whenBuffered: boolean, time: number) => {
+    const outsideItsOwnTime = !visibleForLoad(el, time, timedVisibilityAt());
+    withoutOwnTimingRecords(el, () => releaseMedia(el, whenBuffered, outsideItsOwnTime));
+  };
   const skipFarScenes = createFarSceneSkip((host) =>
     runtimeElementWindow(host, {
       timelineRegistry: window.__timelines ?? {},
@@ -3580,7 +3585,7 @@ export function initSandboxRuntimeModular(): void {
       const holdsPipeline = video
         ? decided || el.readyState > 0 || el.networkState === 2
         : wasPreloading && decided;
-      if (holdsPipeline) withoutOwnTimingRecords(el, () => releaseMedia(el, video || !loadsAhead));
+      if (holdsPipeline) letGo(el, video || !loadsAhead, time);
     } else if (!visible || decided === undefined) {
       // Not a clip a jump lands on: the media sync arms that one, and load() would undo its seek.
       if (visible) preloadMedia(el);
@@ -3598,7 +3603,11 @@ export function initSandboxRuntimeModular(): void {
   const moveMediaWindow = (time: number, clips: RuntimeMediaClip[]) =>
     withTimingResolver(() => {
       const visibleAt = timedVisibilityAt();
-      for (const el of metadataBoundMedia) armedFrom.delete(el);
+      for (const el of metadataBoundMedia) {
+        armedFrom.delete(el);
+        // A sound under the clip loads beside it, not after its picture.
+        if (visibleForLoad(el, time, visibleAt)) giveBackWhenDue(el);
+      }
       for (const el of metadataBoundMedia) {
         if (mediaNearPlayhead.get(el) !== true || clips.some((clip) => clip.el === el)) continue;
         if (
@@ -3609,8 +3618,10 @@ export function initSandboxRuntimeModular(): void {
           continue;
         preloadNearPlayhead(el, false, false, time, false);
       }
-      for (const { el } of clips)
+      for (const { el } of clips) {
+        giveBackWhenDue(el);
         if (mediaNearPlayhead.get(el) === false) mediaNearPlayhead.set(el, true);
+      }
     });
   // Held past the look-ahead so a scrub across its edge does not refetch, and while playing when
   // due at the loop start.
@@ -5536,7 +5547,9 @@ export function initSandboxRuntimeModular(): void {
           isVideoElement(clip.el) &&
           !(clip.el.readyState >= 1 && clip.el.videoWidth === 0) &&
           !isSilencedByHidden(clip.el) &&
-          (clip.el.hasAttribute("src") || clip.el.querySelector("source[src]") !== null) &&
+          (clip.el.hasAttribute("src") ||
+            comesBackWhenDue(clip.el) ||
+            clip.el.querySelector("source[src]") !== null) &&
           isClipOnScreenAt(time, clip.start, clip.end, state.canonicalFps, duration) &&
           clipChainVisibleAt(clip.el.parentElement, time, visibleAt, root),
       );
