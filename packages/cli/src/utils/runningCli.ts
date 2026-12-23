@@ -1,8 +1,17 @@
-import { mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { hyperframesConfigDir } from "./configDir.js";
 
-/** One empty file per live CLI process, named by pid; the background installer waits until none is alive. */
+/** One file per live CLI process, named by pid; the background installer waits until none is alive. */
 export const runningDir = () => hyperframesConfigDir("running");
 const RUNNING_HEARTBEAT_MS = 30_000;
 export const RUNNING_STALE_MS = 10 * 60_000;
@@ -39,6 +48,26 @@ function pruneExitedClis(dir: string, own: string): void {
   }
 }
 
+const STARTED = `started ${performance.timeOrigin}`;
+
+/** When the CLI process `pid` started, as it says itself; null for any other process. */
+export function runningCliStart(pid: number, dir: string = runningDir()): string | null {
+  try {
+    const file = join(dir, String(pid));
+    const beating = Date.now() - statSync(file).mtimeMs <= 3 * RUNNING_HEARTBEAT_MS;
+    const start = readFileSync(file, "utf8");
+    return beating && isAlive(pid) && start.startsWith("started ") ? start : null;
+  } catch {
+    return null;
+  }
+}
+
+function beat(dir: string, file: string): void {
+  if (existsSync(file)) return utimesSync(file, new Date(), new Date());
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(file, STARTED, { mode: 0o600 });
+}
+
 let registered = false;
 
 /** Whether this process is on record as running, so an installer would wait for it to exit. */
@@ -52,12 +81,11 @@ export function registerRunningCli(
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const file = join(dir, String(process.pid));
-    writeFileSync(file, "", { mode: 0o600 });
+    writeFileSync(file, STARTED, { mode: 0o600 });
     pruneExitedClis(dir, String(process.pid));
     const heartbeat = setInterval(() => {
       try {
-        mkdirSync(dir, { recursive: true, mode: 0o700 });
-        writeFileSync(file, String(Date.now()), { mode: 0o600 });
+        beat(dir, file);
       } catch {
         /* best-effort */
       }
